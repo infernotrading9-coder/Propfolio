@@ -56,18 +56,7 @@ const TRADES_API = '/.netlify/functions/db-personal-trades';
 const NOTES_API = '/.netlify/functions/db-notes';
 
 const BALANCE_MARKER = /\[balance\b[^\]]*\]/i;
-/**
- * A note whose body carries this sets the prop ROI target, e.g. `[roi 250]` to aim at 250%.
- * Read from the MARKER rather than the title, because the title parser here is money-shaped
- * (`$50,000`) and an ROI target is a percentage — parsing it as dollars would silently make the
- * target $250,000,000.
- */
-const ROI_MARKER = /\[roi\b([^\]]*)\]/i;
-
 const DEFAULT_PERSONAL_TARGET = 50_000;
-/** Only used before any money has gone to a firm, so the tower has a scale to draw. */
-const DEFAULT_PROP_TARGET = 10_000;
-const DEFAULT_ROI_TARGET = 100;
 const DEFAULT_UNIT = 100;
 
 /** Which climb he was last looking at — the mode should open where he left it. */
@@ -95,14 +84,6 @@ function unitFromBody(body: string | null | undefined): number {
   const m = (body || '').match(/unit:\s*\$?\s*([\d,]+)/i);
   const v = m ? parseFloat(m[1].replace(/,/g, '')) : NaN;
   return Number.isFinite(v) && v > 0 ? v : DEFAULT_UNIT;
-}
-
-/** The ROI target out of `[roi]` / `[roi 250]`, else the default. */
-function roiTargetFromBody(body: string | null | undefined): number {
-  const m = (body || '').match(ROI_MARKER);
-  if (!m) return DEFAULT_ROI_TARGET;
-  const v = parseFloat(String(m[1] || '').replace(/[^\d.]/g, ''));
-  return Number.isFinite(v) && v > 0 ? v : DEFAULT_ROI_TARGET;
 }
 
 /** Anything a challenge stores for payouts — an array, or a bare number on older rows. */
@@ -175,7 +156,8 @@ interface TowerSpec {
   sub: string;
   /** The truth, unclamped — a losing prop book really is negative and the readout must say so. */
   value: number;
-  target: number;
+  /** Null = a climb with no finish line (the prop side). See CitySkyline's no-target mode. */
+  target: number | null;
   unit: number;
   peak: number | null;
   /** How the tower's coins are labelled. Also used for the level-up banner. */
@@ -302,11 +284,6 @@ export const GameMode: React.FC<{
     () => notes.find((n) => BALANCE_MARKER.test(n.body || '') && (moneyFromTitle(n.title) ?? 0) > 0) ?? null,
     [notes],
   );
-  const roiGoal = useMemo(
-    () => notes.find((n) => ROI_MARKER.test(n.body || '')) ?? null,
-    [notes],
-  );
-
   const towers: TowerSpec[] = useMemo(() => {
     const book = propBook(challenges);
 
@@ -334,19 +311,18 @@ export const GameMode: React.FC<{
         sub: 'Net P&L from the firms',
         value: book.pnl,
         /*
-         * IN DOLLARS, at Daniel's request ("for the prop side I want it in $ instead"). One coin
-         * is $100 and ten coins a tower — exactly the personal side — so a prop tower is a $1,000
-         * milestone too.
+         * IN DOLLARS, at Daniel's request ("for the prop side I want it in $ instead"). One window
+         * is $100 and fifty windows a building — exactly the personal side — so a prop building is
+         * a $5,000 milestone too.
          *
-         * THE TARGET is the ROI goal converted: `spend x roiTarget/100`. At the default 100% that
-         * is simply what he has paid the firms, which is the honest prop goal — fill every tower
-         * and he has earned back every dollar they took. It also means progress is unchanged from
-         * when this tower tracked ROI, because PnL/spend IS ROI. The `[roi 250]` marker still
-         * means "aim for 250%", it just now reads out as its dollar equivalent.
+         * ⚠️ NO TARGET, ON PURPOSE. Daniel: *"only personal account should have a target, the prop
+         * side should not."* It used to be `spend x roiTarget/100` — the honest "earn back what the
+         * firms took" goal — with a hardcoded $10,000 scale-stub whenever no money had gone to a
+         * firm yet, which is the "0 of 10,000" he objected to. A prop book has no finish line, so
+         * the city GROWS instead of filling up: one building at $0, one more for every $5,000
+         * earned, forever. That also retired the `[roi N]` marker, which had nothing left to set.
          */
-        target: book.cost > 0
-          ? book.cost * ((roiGoal ? roiTargetFromBody(roiGoal.body) : DEFAULT_ROI_TARGET) / 100)
-          : DEFAULT_PROP_TARGET,
+        target: null,
         unit: DEFAULT_UNIT,
         peak: Math.max(peakPnl(challenges), book.pnl),
         formatValue: money,
@@ -359,7 +335,7 @@ export const GameMode: React.FC<{
           : 'No money spent with the firms yet — the tower starts at the first eval.',
       },
     ];
-  }, [challenges, personalBalance, personalPeak, personalGoal, roiGoal]);
+  }, [challenges, personalBalance, personalPeak, personalGoal]);
 
   const tower = towers.find((t) => t.key === active) ?? towers[0];
   const other = active === 'personal' ? 'Prop' : 'Personal';
@@ -369,8 +345,12 @@ export const GameMode: React.FC<{
   const value = tower.value + (devDeltas[tower.key] ?? 0);
   const current = Math.max(0, value);
   const held = Math.floor(current / tower.unit);
-  const totalCoins = Math.ceil(tower.target / tower.unit);
-  const pctOfTarget = Math.max(0, Math.min(100, Math.round((value / tower.target) * 100)));
+  /** Null on the prop side — there is no target to be a fraction of. */
+  const towerTarget = tower.target;
+  const totalCoins = towerTarget ? Math.ceil(towerTarget / tower.unit) : null;
+  const pctOfTarget = towerTarget
+    ? Math.max(0, Math.min(100, Math.round((value / towerTarget) * 100)))
+    : null;
 
   return (
     <div
@@ -449,7 +429,10 @@ export const GameMode: React.FC<{
                   {tower.headlineFormat(value)}
                 </div>
                 <div className="mt-1 text-xs text-white/45">
-                  of {money(tower.target)} · {pctOfTarget}%
+                  {towerTarget
+                    ? <>of {money(towerTarget)} · {pctOfTarget}%</>
+                    // No target to be a fraction of, so say the thing that IS true: it only grows.
+                    : <>no target — the city just keeps growing</>}
                 </div>
               </div>
             </div>
@@ -487,7 +470,8 @@ export const GameMode: React.FC<{
             <div className="mt-3 flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
               <div className="min-w-0">
                 <p className="text-[11px] text-white/30">
-                  {held.toLocaleString()} / {totalCoins.toLocaleString()} coins · 1 coin ={' '}
+                  {held.toLocaleString()}
+                  {totalCoins != null ? ` / ${totalCoins.toLocaleString()}` : ''} coins · 1 coin ={' '}
                   {tower.formatValue(tower.unit)}
                 </p>
                 {tower.detail && <p className="mt-0.5 text-[11px] text-white/25">{tower.detail}</p>}
