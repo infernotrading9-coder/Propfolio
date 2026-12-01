@@ -561,6 +561,9 @@ export const agendaOverrides = pgTable('agenda_overrides', {
   movedToDate: text('moved_to_date'), // null = stayed on `date`; set by a cross-day drag
   startTime: text('start_time'), // null = all-day
   endTime: text('end_time'),
+  // true = he deleted this entry from the calendar. Recorded rather than applied, because the
+  // calendar cannot delete from the bot's `daily_agenda` — see 71-agenda-override-deleted.mjs.
+  deleted: boolean('deleted').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow(),
   updatedAt: timestamp('updated_at').defaultNow(),
 });

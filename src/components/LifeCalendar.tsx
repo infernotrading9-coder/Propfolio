@@ -67,7 +67,20 @@ export interface AgendaOverride {
   movedToDate: string | null;
   startTime: string | null;
   endTime: string | null;
+  /** true = he deleted this entry here. The bot removes it from Obsidian, then clears the row. */
+  deleted?: boolean;
 }
+
+/**
+ * What the item menu is about.
+ *
+ * An entry the BOT pushed gets only a delete: the site must never rewrite `daily_agenda` (its POST
+ * replaces a whole day, so a site-side edit comes straight back). The delete is recorded as an
+ * override for the bot to reconcile — see `removeAgendaEntry`.
+ */
+type MenuState =
+  | { x: number; y: number; kind: 'item'; item: LifeItem }
+  | { x: number; y: number; kind: 'agenda'; date: string; title: string };
 
 /** An agenda entry, placed on a day AFTER any override has been applied. */
 interface PlacedAgenda extends AgendaEntry {
@@ -335,7 +348,7 @@ export const LifeCalendar: React.FC = () => {
    * ⚠️ A hold is deliberately NOT a double-click. A single tap on a chip already opens the editor,
    * so a double-click would fire that editor FIRST and then drop the menu on top of it.
    */
-  const [menu, setMenu] = useState<{ x: number; y: number; item: LifeItem } | null>(null);
+  const [menu, setMenu] = useState<MenuState | null>(null);
   const pressTimer = useRef<number | null>(null);
 
   const cancelPress = () => {
@@ -357,16 +370,27 @@ export const LifeCalendar: React.FC = () => {
     cancelPress();
     justDragged.current = true;
     window.setTimeout(() => { justDragged.current = false; }, 500);
-    setMenu({ x, y, item });
+    setMenu({ x, y, kind: 'item', item });
   };
 
-  /** Arm the hold. `abort` throws away whatever drag the same finger had started. */
-  const armPress = (x: number, y: number, item: LifeItem, abort: () => void) => {
+  /** The same menu for an entry the BOT owns. Delete is the only thing it can offer. */
+  const showAgendaMenu = (x: number, y: number, date: string, title: string) => {
+    cancelPress();
+    justDragged.current = true;
+    window.setTimeout(() => { justDragged.current = false; }, 500);
+    setMenu({ x, y, kind: 'agenda', date, title });
+  };
+
+  /**
+   * Arm the hold. `open` decides WHICH menu appears; `abort` throws away whatever drag the same
+   * finger had started.
+   */
+  const armPress = (open: () => void, abort: () => void) => {
     cancelPress();
     pressTimer.current = window.setTimeout(() => {
       pressTimer.current = null;
       abort();                     // a hold is not a drag: the release must not move the item
-      showMenu(x, y, item);
+      open();
     }, LONG_PRESS_MS);
   };
 
@@ -564,6 +588,13 @@ export const LifeCalendar: React.FC = () => {
     for (const [date, entries] of Object.entries(rawAgenda)) {
       for (const e of entries) {
         const o = byKey.get(`${date}::${e.title}`);
+        /*
+         * A DELETED override means he took this entry off the calendar. Skip it entirely — and
+         * keep skipping it however often the bot re-pushes the original, which is the whole point
+         * of recording the delete as an override instead of a local hide. The bot reads the row,
+         * deletes the line from Obsidian, and clears it.
+         */
+        if (o?.deleted) continue;
         const placed: PlacedAgenda = {
           ...e,
           startTime: o ? (o.startTime ?? undefined) : e.startTime,
@@ -734,6 +765,44 @@ export const LifeCalendar: React.FC = () => {
     }
   };
 
+  /**
+   * TAKE AN IMPORTED ENTRY OFF THE CALENDAR — and off Obsidian with it.
+   *
+   * ⚠️ The site cannot delete from `daily_agenda`. That table is Wispersonalbot's and its POST
+   * replaces a whole day, so a DELETE here would be recreated on the very next push. So this
+   * records a `deleted` OVERRIDE instead — the same mechanism a drag already uses — which does two
+   * things at once: the calendar applies it on top of the stored entry, so it vanishes now and
+   * STAYS gone across every re-push; and the bot reads it on its next run to delete the line from
+   * Obsidian, after which it clears the row. See PROPFOLIO-AGENDA-DELETE.md for the bot's half.
+   */
+  const removeAgendaEntry = async (sourceDate: string, title: string) => {
+    if (!window.confirm(
+      `Delete "${title}"?\n\nIt is re-pushed from Obsidian every time, so this also removes it there `
+      + `on Wispersonalbot's next run.`,
+    )) return;
+    const snapshot = overrides;
+    const optimistic: AgendaOverride = {
+      id: `local:${sourceDate}::${title}`, date: sourceDate, title,
+      movedToDate: null, startTime: null, endTime: null, deleted: true,
+    };
+    const without = (list: AgendaOverride[]) => list.filter((o) => !(o.date === sourceDate && o.title === title));
+    setOverrides((prev) => [...without(prev), optimistic]);
+    try {
+      const res = await fetch(AGENDA_API, {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ action: 'override-entry', date: sourceDate, title, deleted: true }),
+      });
+      const data = await res.json().catch(() => ({} as any));
+      if (!res.ok) throw new Error(data?.error || `Could not delete (${res.status})`);
+      setOverrides((prev) => [...without(prev), data.override as AgendaOverride]);
+      flash('Deleted — it will be removed from Obsidian on the next run.');
+    } catch (e: any) {
+      setOverrides(snapshot);
+      flash(e?.message || 'Could not delete that agenda entry');
+    }
+  };
+
   // ── drag handlers (pointer events — iPad safe) ──────────────────────────
   const onChipDown = (e: React.PointerEvent, it: LifeItem) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
@@ -743,7 +812,9 @@ export const LifeCalendar: React.FC = () => {
     try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* drag still works without capture */ }
     dragRef.current = { id: it.id, fromDate: it.date, x: e.clientX, y: e.clientY, moved: false, pid: e.pointerId };
     // A hold (not a movement) is the touch route to the menu.
-    armPress(e.clientX, e.clientY, it, () => { dragRef.current = null; });
+    const px = e.clientX;
+    const py = e.clientY;
+    armPress(() => showMenu(px, py, it), () => { dragRef.current = null; });
   };
 
   const onChipMove = (e: React.PointerEvent) => {
@@ -934,10 +1005,18 @@ export const LifeCalendar: React.FC = () => {
       grabMin: startMin === null ? 0 : ((e.clientY - rect.top) / HOUR_PX) * 60,
       x: e.clientX, y: e.clientY, moved: false, pid: e.pointerId,
     };
-    // Only HIS OWN items get the menu — the imported agenda layer belongs to the bot.
+    /*
+     * A hold opens the menu for BOTH layers: his own items (Edit + Delete) and the bot's agenda
+     * entries (Delete only, recorded as an override for the bot to reconcile).
+     */
+    const px = e.clientX;
+    const py = e.clientY;
     if (payload.source === 'item') {
       const it = items.find((i) => i.id === payload.id);
-      if (it) armPress(e.clientX, e.clientY, it, () => { evDragRef.current = null; });
+      if (it) armPress(() => showMenu(px, py, it), () => { evDragRef.current = null; });
+    } else {
+      const { sourceDate, title } = payload;
+      armPress(() => showAgendaMenu(px, py, sourceDate, title), () => { evDragRef.current = null; });
     }
     // These listeners exist because the block's up-handler is on the window, so the release
     // that ends a hold never passes through endDrag.
@@ -1245,11 +1324,21 @@ export const LifeCalendar: React.FC = () => {
                       {a.startTime ? `${fmt12(a.startTime)}${a.endTime ? ` – ${fmt12(a.endTime)}` : ''}` : 'All day'}
                     </div>
                   </div>
+                  {/* Always visible — a hover-gated button is unreachable on an iPad. */}
+                  <button
+                    onClick={() => removeAgendaEntry(date, a.title)}
+                    aria-label={`Delete ${a.title}`}
+                    title="Delete — this also removes it from Obsidian on the bot's next run"
+                    className="shrink-0 rounded p-1 text-white/45 transition-colors hover:bg-white/10 hover:text-white"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
                 </div>
               ))}
             </div>
             <div className="mt-2 text-[11px] text-white/30">
-              Pushed from Obsidian — edit these in your calendar files, not here.
+              Pushed from Obsidian. Hold or right-click one to delete it — that also takes it out
+              of Obsidian on Wispersonalbot's next run. Change the times in your calendar files.
             </div>
           </div>
         )}
@@ -1461,16 +1550,18 @@ export const LifeCalendar: React.FC = () => {
                             const it = items.find((i) => i.id === r.id);
                             if (it) openEdit(it);
                           } else {
-                            flash('From your agenda — drag it to change the time; Wiz syncs Obsidian to match.');
+                            flash('From your agenda — hold or right-click to delete it, or drag to change the time. Wiz syncs Obsidian to match.');
                           }
                         }}
                         onContextMenu={(e) => {
-                          if (r.source !== 'item') return;      // the bot's entries stay read-only
-                          const it = items.find((i) => i.id === r.id);
-                          if (!it) return;
                           e.preventDefault();
                           e.stopPropagation();
-                          showMenu(e.clientX, e.clientY, it);
+                          if (r.source === 'item') {
+                            const it = items.find((i) => i.id === r.id);
+                            if (it) showMenu(e.clientX, e.clientY, it);
+                          } else {
+                            showAgendaMenu(e.clientX, e.clientY, r.sourceDate, r.title);
+                          }
                         }}
                         title={r.source === 'agenda'
                           ? `${r.title} — from your Obsidian agenda; drag to change the time or day`
@@ -1684,7 +1775,7 @@ export const LifeCalendar: React.FC = () => {
       {/* ── Item menu: right-click, or a hold on a touch screen ───────────── */}
       {menu && (() => {
         // Pulled out of `menu` so the handlers below cannot see it as possibly-null.
-        const it = menu.item;
+        const m = menu;
         // ⚠️ Flip back inside the viewport. A menu opened near the bottom-right corner of an iPad
         // would otherwise hang half off the screen with Delete unreachable.
         const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
@@ -1704,22 +1795,43 @@ export const LifeCalendar: React.FC = () => {
               // Taps inside the menu must not reach the backdrop that closes it.
               onPointerDown={(e) => e.stopPropagation()}
             >
-              <div className="truncate px-3 pb-1 pt-1.5 text-[10px] font-bold uppercase tracking-wider text-white/40">
-                {it.kind === 'todo' ? 'Todo' : 'Event'} · {it.title}
-              </div>
-              <button
-                onClick={() => { setMenu(null); openEdit(it); }}
-                className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm text-white/90 transition-colors hover:bg-white/10"
-              >
-                <Pencil className="h-4 w-4 text-cyan-300" /> Edit
-              </button>
-              <button
-                onClick={() => { setMenu(null); removeItem(it); }}
-                disabled={!!busyIds[it.id]}
-                className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm text-rose-200 transition-colors hover:bg-rose-400/15 disabled:opacity-50"
-              >
-                <Trash2 className="h-4 w-4" /> Delete
-              </button>
+              {m.kind === 'item' ? (
+                <>
+                  <div className="truncate px-3 pb-1 pt-1.5 text-[10px] font-bold uppercase tracking-wider text-white/40">
+                    {m.item.kind === 'todo' ? 'Todo' : 'Event'} · {m.item.title}
+                  </div>
+                  <button
+                    onClick={() => { setMenu(null); openEdit(m.item); }}
+                    className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm text-white/90 transition-colors hover:bg-white/10"
+                  >
+                    <Pencil className="h-4 w-4 text-cyan-300" /> Edit
+                  </button>
+                  <button
+                    onClick={() => { setMenu(null); removeItem(m.item); }}
+                    disabled={!!busyIds[m.item.id]}
+                    className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm text-rose-200 transition-colors hover:bg-rose-400/15 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-4 w-4" /> Delete
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div className="truncate px-3 pb-1 pt-1.5 text-[10px] font-bold uppercase tracking-wider text-white/40">
+                    From your agenda · {m.title}
+                  </div>
+                  {/* No Edit: the site can never rewrite the bot's table, so offering one would
+                      promise something that gets reverted on the next push. */}
+                  <button
+                    onClick={() => { setMenu(null); removeAgendaEntry(m.date, m.title); }}
+                    className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm text-rose-200 transition-colors hover:bg-rose-400/15"
+                  >
+                    <Trash2 className="h-4 w-4" /> Delete
+                  </button>
+                  <div className="px-3 pb-2 pt-1 text-[10px] leading-snug text-white/35">
+                    Also removes it from Obsidian on the next run.
+                  </div>
+                </>
+              )}
             </div>
           </div>
         );

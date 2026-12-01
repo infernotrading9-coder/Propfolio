@@ -24,6 +24,7 @@ function etToday(): string {
  *
  * POST { date, entries }                    → REPLACES that date's entries  [the bot]
  * POST { action: 'override-entry',   ... }  → upsert Daniel's site-side edit  [the calendar]
+ * POST { action: 'override-entry', deleted: true } → he DELETED the entry      [the calendar]
  * POST { action: 'clear-overrides',  ... }  → drop overrides after reconciling
  *
  * ⚠️ THE TWO WRITE PATHS ARE NOT THE SAME THING, and that is deliberate.
@@ -60,6 +61,8 @@ const shapeOverride = (r: any) => ({
   movedToDate: r.movedToDate ?? null,
   startTime: r.startTime ?? null,
   endTime: r.endTime ?? null,
+  /** He deleted this entry. The calendar hides it; the bot removes it from Obsidian. */
+  deleted: r.deleted === true,
   updatedAt: r.updatedAt,
 })
 
@@ -150,11 +153,21 @@ export const handler: Handler = async (event) => {
       const movedToDate = body.movedToDate ? String(body.movedToDate) : null
       if (movedToDate && badDate(movedToDate)) return json(400, { error: 'movedToDate must be YYYY-MM-DD' }, headers)
 
+      /**
+       * A DELETE is recorded, not applied.
+       *
+       * `daily_agenda` belongs to Wispersonalbot and its POST replaces a whole day, so deleting
+       * the row here would just be recreated on the next push. Recording `deleted` on the override
+       * hides the entry in the calendar (overrides win) and survives every re-push; the bot reads
+       * it, removes the line from Obsidian, then clears it via `clear-overrides`.
+       */
+      const deleted = body.deleted === true
+
       const [row] = await db.insert(agendaOverrides)
-        .values({ userId: user.id, date, title: title.slice(0, 300), movedToDate, startTime, endTime })
+        .values({ userId: user.id, date, title: title.slice(0, 300), movedToDate, startTime, endTime, deleted })
         .onConflictDoUpdate({
           target: [agendaOverrides.userId, agendaOverrides.date, agendaOverrides.title],
-          set: { movedToDate, startTime, endTime, updatedAt: new Date() },
+          set: { movedToDate, startTime, endTime, deleted, updatedAt: new Date() },
         })
         .returning()
       return json(200, { override: shapeOverride(row) }, headers)
