@@ -79,6 +79,12 @@ const API = '/.netlify/functions/db-life-calendar';
 const AGENDA_API = '/.netlify/functions/daily-agenda';
 
 /**
+ * How long a finger must HOLD before the item menu opens. 0.5s is the iOS convention, and going
+ * longer than the system's own long-press makes the gesture feel broken.
+ */
+const LONG_PRESS_MS = 500;
+
+/**
  * The categories offered in the editor, with their colours.
  *
  * Full class strings per category — never build them by interpolating Tailwind
@@ -320,6 +326,67 @@ export const LifeCalendar: React.FC = () => {
   const dragRef = useRef<{ id: string; fromDate: string; x: number; y: number; moved: boolean; pid: number } | null>(null);
   /** A drag ends with a click; swallow exactly that one so dropping never opens the editor. */
   const justDragged = useRef(false);
+
+  /**
+   * THE ITEM MENU — right-click on a desktop, or a LONG PRESS on a touch device.
+   *
+   * ⚠️ Touch has no right-click, which is why the hold is here at all: without it the whole
+   * affordance would be desktop-only, and Daniel reads this tab on an iPad.
+   * ⚠️ A hold is deliberately NOT a double-click. A single tap on a chip already opens the editor,
+   * so a double-click would fire that editor FIRST and then drop the menu on top of it.
+   */
+  const [menu, setMenu] = useState<{ x: number; y: number; item: LifeItem } | null>(null);
+  const pressTimer = useRef<number | null>(null);
+
+  const cancelPress = () => {
+    if (pressTimer.current != null) {
+      window.clearTimeout(pressTimer.current);
+      pressTimer.current = null;
+    }
+  };
+
+  /**
+   * Open the menu at a viewport point.
+   *
+   * `justDragged` is set here because a HOLD ends with a click exactly like a drag does — and
+   * without swallowing it, the chip's own onClick would open the editor behind the menu. Nothing
+   * else is guaranteed to run afterwards, so this flag clears itself rather than waiting to be
+   * reset by a pointerup that may never fire (a mouse right-click sends none).
+   */
+  const showMenu = (x: number, y: number, item: LifeItem) => {
+    cancelPress();
+    justDragged.current = true;
+    window.setTimeout(() => { justDragged.current = false; }, 500);
+    setMenu({ x, y, item });
+  };
+
+  /** Arm the hold. `abort` throws away whatever drag the same finger had started. */
+  const armPress = (x: number, y: number, item: LifeItem, abort: () => void) => {
+    cancelPress();
+    pressTimer.current = window.setTimeout(() => {
+      pressTimer.current = null;
+      abort();                     // a hold is not a drag: the release must not move the item
+      showMenu(x, y, item);
+    }, LONG_PRESS_MS);
+  };
+
+  /** Dismissed by Escape, or by scrolling/resizing out from under it. */
+  useEffect(() => {
+    if (!menu) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setMenu(null); };
+    const close = () => setMenu(null);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [menu]);
+
+  /** A pending hold must not outlive the component. */
+  useEffect(() => () => cancelPress(), []);
 
   /**
    * The TIME GRID's own drag. It moves an event BOTH ways — vertically to a new
@@ -675,6 +742,8 @@ export const LifeCalendar: React.FC = () => {
     // otherwise throw out of the handler and kill the whole chip interaction.
     try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* drag still works without capture */ }
     dragRef.current = { id: it.id, fromDate: it.date, x: e.clientX, y: e.clientY, moved: false, pid: e.pointerId };
+    // A hold (not a movement) is the touch route to the menu.
+    armPress(e.clientX, e.clientY, it, () => { dragRef.current = null; });
   };
 
   const onChipMove = (e: React.PointerEvent) => {
@@ -684,6 +753,7 @@ export const LifeCalendar: React.FC = () => {
       // 7px of travel is a DRAG, not a tap — otherwise every tap nudges the item.
       if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < 7) return;
       d.moved = true;
+      cancelPress();                       // it moved, so it was never a hold
       setDraggingId(d.id);
       justDragged.current = true;
     }
@@ -697,6 +767,7 @@ export const LifeCalendar: React.FC = () => {
   };
 
   const endDrag = (e: React.PointerEvent) => {
+    cancelPress();
     const d = dragRef.current;
     if (!d || d.pid !== e.pointerId) return;
     dragRef.current = null;
@@ -750,6 +821,7 @@ export const LifeCalendar: React.FC = () => {
     if (!d.moved) {
       if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < 5) return;
       d.moved = true;
+      cancelPress();                       // it moved, so it was never a hold
       justDragged.current = true;
     }
     // Resize passes grabMin 0 on purpose: a move offsets by where the finger landed
@@ -862,6 +934,15 @@ export const LifeCalendar: React.FC = () => {
       grabMin: startMin === null ? 0 : ((e.clientY - rect.top) / HOUR_PX) * 60,
       x: e.clientX, y: e.clientY, moved: false, pid: e.pointerId,
     };
+    // Only HIS OWN items get the menu — the imported agenda layer belongs to the bot.
+    if (payload.source === 'item') {
+      const it = items.find((i) => i.id === payload.id);
+      if (it) armPress(e.clientX, e.clientY, it, () => { evDragRef.current = null; });
+    }
+    // These listeners exist because the block's up-handler is on the window, so the release
+    // that ends a hold never passes through endDrag.
+    window.addEventListener('pointerup', cancelPress, { once: true });
+    window.addEventListener('pointercancel', cancelPress, { once: true });
     detachEvDrag();
     evHandlersRef.current = { move: onEvMove, up: onEvUp };
     window.addEventListener('pointermove', onEvMove);
@@ -980,7 +1061,8 @@ export const LifeCalendar: React.FC = () => {
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
         onClick={(e) => { e.stopPropagation(); if (justDragged.current) return; openEdit(it); }}
-        title={`${it.title} — drag to another day`}
+        onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); showMenu(e.clientX, e.clientY, it); }}
+        title={`${it.title} — tap to edit, hold or right-click for options, drag to another day`}
         className={`flex touch-none select-none items-center gap-1 overflow-hidden rounded border px-1 py-0.5 text-[10px] leading-tight ${
           catOf(it.category, it.color).chip
         } ${draggingId === it.id ? 'pointer-events-none opacity-40' : 'cursor-grab'} ${
@@ -1060,7 +1142,9 @@ export const LifeCalendar: React.FC = () => {
                     </div>
                     {it.notes && <div className="mt-1 whitespace-pre-wrap text-[11px] opacity-70">{it.notes}</div>}
                   </div>
-                  <div className="flex shrink-0 gap-0.5 opacity-60 transition-opacity group-hover:opacity-100">
+                  {/* ⚠️ Always visible. These used to be group-hover only, which on an iPad —
+                      where hover never fires — left the only Edit/Delete affordance dimmed. */}
+                  <div className="flex shrink-0 gap-0.5 text-white/70">
                     <button onClick={() => openEdit(it)} aria-label="Edit" className="rounded p-1 hover:bg-black/20">
                       <Pencil className="h-3.5 w-3.5" />
                     </button>
@@ -1129,7 +1213,7 @@ export const LifeCalendar: React.FC = () => {
                   <button
                     onClick={() => removeItem(it)}
                     aria-label="Delete"
-                    className="shrink-0 rounded p-1 text-white/40 opacity-0 transition-opacity hover:bg-white/10 hover:text-white group-hover:opacity-100"
+                    className="shrink-0 rounded p-1 text-white/50 transition-colors hover:bg-white/10 hover:text-white"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -1380,9 +1464,17 @@ export const LifeCalendar: React.FC = () => {
                             flash('From your agenda — drag it to change the time; Wiz syncs Obsidian to match.');
                           }
                         }}
+                        onContextMenu={(e) => {
+                          if (r.source !== 'item') return;      // the bot's entries stay read-only
+                          const it = items.find((i) => i.id === r.id);
+                          if (!it) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          showMenu(e.clientX, e.clientY, it);
+                        }}
                         title={r.source === 'agenda'
                           ? `${r.title} — from your Obsidian agenda; drag to change the time or day`
-                          : `${r.title} — drag to change the time or day`}
+                          : `${r.title} — tap to edit, hold or right-click for options, drag to change the time`}
                         className={`absolute z-10 cursor-grab touch-none select-none overflow-hidden border px-1 py-0.5 text-[10px] leading-tight ${
                           catOf(r.category, r.color).chip
                         } ${r.source === 'agenda' ? 'border-dashed' : ''} ${
@@ -1588,6 +1680,50 @@ export const LifeCalendar: React.FC = () => {
 
         </NeonCard>
       </div>
+
+      {/* ── Item menu: right-click, or a hold on a touch screen ───────────── */}
+      {menu && (() => {
+        // Pulled out of `menu` so the handlers below cannot see it as possibly-null.
+        const it = menu.item;
+        // ⚠️ Flip back inside the viewport. A menu opened near the bottom-right corner of an iPad
+        // would otherwise hang half off the screen with Delete unreachable.
+        const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
+        const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
+        return (
+          <div
+            className="fixed inset-0 z-[80]"
+            onPointerDown={() => setMenu(null)}
+            onContextMenu={(e) => { e.preventDefault(); setMenu(null); }}
+          >
+            <div
+              className="absolute min-w-[184px] overflow-hidden rounded-xl border border-white/15 bg-[#0a0f18] py-1 shadow-2xl"
+              style={{
+                left: Math.max(8, Math.min(menu.x, vw - 200)),
+                top: Math.max(8, Math.min(menu.y, vh - 132)),
+              }}
+              // Taps inside the menu must not reach the backdrop that closes it.
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <div className="truncate px-3 pb-1 pt-1.5 text-[10px] font-bold uppercase tracking-wider text-white/40">
+                {it.kind === 'todo' ? 'Todo' : 'Event'} · {it.title}
+              </div>
+              <button
+                onClick={() => { setMenu(null); openEdit(it); }}
+                className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm text-white/90 transition-colors hover:bg-white/10"
+              >
+                <Pencil className="h-4 w-4 text-cyan-300" /> Edit
+              </button>
+              <button
+                onClick={() => { setMenu(null); removeItem(it); }}
+                disabled={!!busyIds[it.id]}
+                className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm text-rose-200 transition-colors hover:bg-rose-400/15 disabled:opacity-50"
+              >
+                <Trash2 className="h-4 w-4" /> Delete
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* ── Editor ──────────────────────────────────────────────────────── */}
       {editor && (
