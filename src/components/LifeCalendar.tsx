@@ -257,6 +257,35 @@ const fromMin = (min: number) => {
 const snapMin = (min: number) => Math.round(min / SNAP_MIN) * SNAP_MIN;
 
 /**
+ * HOW LONG A TIMED ENTRY LASTS — midnight-aware.
+ *
+ * ⚠️ `end <= start` does NOT mean "no duration". It means the entry runs PAST MIDNIGHT
+ * (23:00 → 01:00). Reading it as one hour, which is what this did, drew the wrong block AND — the
+ * bug Daniel actually hit — meant the entry never appeared on the day it ended on.
+ */
+export const spanMin = (start: number, end: number | null): number => {
+  if (end === null || end === start) return 60;     // no end given, or a zero-length slip
+  return end > start ? end - start : end + DAY_MINUTES - start;
+};
+
+/**
+ * Step a YYYY-MM-DD by whole days in LOCAL time.
+ * ⚠️ Never via `toISOString` — see the DST/timezone note at the top of the file.
+ */
+export const shiftDay = (iso: string, by: number): string => {
+  const d = parseLocalDate(iso);
+  d.setDate(d.getDate() + by);
+  return toLocalISODate(d);
+};
+
+/** True when the end time lands on the following day — used to label it, so there is no guessing. */
+export const crossesMidnight = (startTime?: string | null, endTime?: string | null): boolean => {
+  const s = toMin(startTime);
+  const e = toMin(endTime);
+  return s !== null && e !== null && e < s;
+};
+
+/**
  * Greedy column packing for a day's timed events, so two overlapping things sit
  * SIDE BY SIDE instead of one drawing over the other. Returns { col, cols } per
  * id: which slot it occupies and how many slots the overlapping group needs.
@@ -290,6 +319,22 @@ function longDay(iso: string) {
 type EditorState = {
   open: boolean;
   id: string | null;          // null = creating
+  /**
+   * WHAT THIS EDIT ACTUALLY WRITES TO.
+   *
+   *   'item'   — one of his own rows in `life_calendar_items`. A full edit: title, day, times,
+   *              category, colour, notes.
+   *   'agenda' — an entry the BOT owns, pushed from Obsidian. It can only be edited through an
+   *              OVERRIDE, so only the day and the clock times are editable. The title is NOT:
+   *              the title is the join key between the override and the bot's next sync, so
+   *              renaming it here would orphan the override and the entry would come back.
+   *
+   * Daniel: *"can I get an option to edit it — I can only edit today's events, not anything I click
+   * on."* Half his calendar is bot-owned, and every one of those only ever offered Delete.
+   */
+  mode: 'item' | 'agenda';
+  /** mode 'agenda': the (date, title) of the STORED entry this override targets. */
+  agendaSourceDate: string;
   kind: 'event' | 'todo';
   title: string;
   date: string;
@@ -302,7 +347,7 @@ type EditorState = {
 };
 
 const blankEditor = (date: string, kind: 'event' | 'todo' = 'event', startTime = ''): EditorState => ({
-  open: true, id: null, kind, title: '', date,
+  open: true, id: null, mode: 'item', agendaSourceDate: '', kind, title: '', date,
   startTime,
   // An hour by default, so clicking an empty slot in the time grid gives a usable
   // block instead of a zero-length one.
@@ -486,7 +531,14 @@ export const LifeCalendar: React.FC = () => {
    *   day   — just that day
    * So switching to Day stops pulling a month of rows just to show one.
    */
-  const rangeFrom = viewMode === 'month' ? days[0].date : viewMode === 'week' ? weekDates[0] : selectedDate;
+  /**
+   * ⚠️ ONE DAY EARLIER than the view. An entry that ran past midnight is drawn as a continuation
+   * on the day it finishes, so the FIRST visible day needs the day before it to know about one.
+   */
+  const rangeFrom = shiftDay(
+    viewMode === 'month' ? days[0].date : viewMode === 'week' ? weekDates[0] : selectedDate,
+    -1,
+  );
   const rangeTo = viewMode === 'month' ? days[days.length - 1].date : viewMode === 'week' ? weekDates[6] : selectedDate;
 
   const getAuthHeaders = useCallback(() => {
@@ -617,6 +669,8 @@ export const LifeCalendar: React.FC = () => {
   const openEdit = (it: LifeItem) => setEditor({
     open: true,
     id: it.id,
+    mode: 'item',
+    agendaSourceDate: '',
     kind: it.kind,
     title: it.title,
     date: it.date,
@@ -628,8 +682,68 @@ export const LifeCalendar: React.FC = () => {
     notes: it.notes || '',
   });
 
+  /**
+   * The times an agenda entry is CURRENTLY showing: his override if he has made one, otherwise
+   * whatever the bot pushed. Opening the editor on the stored value and then saving would silently
+   * undo a drag he already did, which is the kind of quiet revert that costs an hour of trust.
+   */
+  const agendaEditTarget = (sourceDate: string, title: string) => {
+    const o = overrides.find((x) => x.date === sourceDate && x.title === title);
+    const e = (rawAgenda[sourceDate] || []).find((x) => x.title === title);
+    return {
+      startTime: o ? (o.startTime ?? '') : (e?.startTime ?? ''),
+      endTime: o ? (o.endTime ?? '') : (e?.endTime ?? ''),
+      date: o?.movedToDate || sourceDate,
+    };
+  };
+
+  /**
+   * EDIT A BOT-OWNED ENTRY. Same editor, `mode: 'agenda'` — the title is locked (it is the join
+   * key), and saving writes an OVERRIDE rather than touching `daily_agenda`.
+   */
+  const openAgendaEdit = (sourceDate: string, title: string) => {
+    const t = agendaEditTarget(sourceDate, title);
+    setEditor({
+      open: true, id: null, mode: 'agenda', agendaSourceDate: sourceDate,
+      kind: 'event', title,
+      date: t.date,
+      startTime: t.startTime,
+      endTime: t.endTime,
+      category: 'other', bucket: '', color: '', notes: '',
+    });
+  };
+
   const saveEditor = async () => {
     if (!editor) return;
+
+    /*
+     * ⚠️ A BOT-OWNED ENTRY IS SAVED AS AN OVERRIDE, never as a write to `daily_agenda`. That table
+     * belongs to the bot and its push replaces a whole day, so a direct save would be reverted on
+     * the next run with no explanation. The override wins over the stored value instead, and the bot
+     * reconciles Obsidian from it — the same path a drag already uses.
+     *
+     * `movedTo = null` when the day did not change, so an edit to the times alone cannot be read as
+     * "he moved it to the same day" and quietly blank a previous move.
+     */
+    if (editor.mode === 'agenda') {
+      setSaving(true);
+      try {
+        const movedTo = editor.date === editor.agendaSourceDate ? null : editor.date;
+        await overrideAgendaEntry(
+          editor.agendaSourceDate,
+          editor.title,
+          movedTo,
+          editor.startTime || null,
+          editor.endTime || null,
+        );
+        setSelectedDate(editor.date);
+        setEditor(null);
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
     const title = editor.title.trim();
     if (!title) { flash('Give it a title first'); return; }
 
@@ -740,8 +854,8 @@ export const LifeCalendar: React.FC = () => {
     sourceDate: string,
     title: string,
     movedToDate: string | null,
-    startTime: string,
-    endTime: string,
+    startTime: string | null,
+    endTime: string | null,
   ) => {
     const snapshot = overrides;
     const optimistic: AgendaOverride = {
@@ -989,7 +1103,8 @@ export const LifeCalendar: React.FC = () => {
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const startMin = toMin(payload.startTime);
     const endMin = toMin(payload.endTime);
-    const durMin = startMin !== null && endMin !== null && endMin > startMin ? endMin - startMin : 60;
+    // Midnight-aware: 23:00 → 01:00 is TWO hours. See spanMin.
+    const durMin = startMin === null ? 60 : spanMin(startMin, endMin);
     evDragRef.current = {
       key: payload.id || `ag:${payload.sourceDate}::${payload.title}`,
       source: payload.source,
@@ -1217,7 +1332,11 @@ export const LifeCalendar: React.FC = () => {
                     <div className="truncate text-sm font-semibold">{it.title}</div>
                     <div className="mt-0.5 flex items-center gap-1 text-[11px] opacity-80">
                       <Clock className="h-3 w-3" />
-                      {it.startTime ? `${fmt12(it.startTime)}${it.endTime ? ` – ${fmt12(it.endTime)}` : ''}` : 'All day'}
+                      {it.startTime
+                        ? `${fmt12(it.startTime)}${it.endTime
+                          ? ` – ${fmt12(it.endTime)}${crossesMidnight(it.startTime, it.endTime) ? ' (next day)' : ''}`
+                          : ''}`
+                        : 'All day'}
                     </div>
                     {it.notes && <div className="mt-1 whitespace-pre-wrap text-[11px] opacity-70">{it.notes}</div>}
                   </div>
@@ -1326,6 +1445,14 @@ export const LifeCalendar: React.FC = () => {
                   </div>
                   {/* Always visible — a hover-gated button is unreachable on an iPad. */}
                   <button
+                    onClick={() => openAgendaEdit(a.sourceDate, a.title)}
+                    aria-label={`Edit ${a.title}`}
+                    title="Edit the day and times — saved as an override the bot honours"
+                    className="shrink-0 rounded p-1 text-white/45 transition-colors hover:bg-white/10 hover:text-white"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  <button
                     onClick={() => removeAgendaEntry(date, a.title)}
                     aria-label={`Delete ${a.title}`}
                     title="Delete — this also removes it from Obsidian on the bot's next run"
@@ -1372,25 +1499,52 @@ export const LifeCalendar: React.FC = () => {
       ...(byDate[date] || []).flatMap((it) => {
         const s = toMin(it.startTime);
         if (s === null) return [];
-        const e = toMin(it.endTime);
-        return [{
+        const span = spanMin(s, toMin(it.endTime));
+        /*
+         * An entry that runs past midnight is drawn TWICE: clipped at the end of the day it starts
+         * on, then again as a `continuation` from 00:00 on the day it actually finishes.
+         *
+         * ⚠️ The continuation is NOT draggable. Dragging it would rewrite the whole entry from the
+         * tail alone — the head's date and time would be silently lost.
+         */
+        const head = {
           key: it.id, source: 'item' as const, id: it.id, title: it.title,
           sourceDate: date, origDate: date, category: it.category ?? null,
           // Grid blocks honour a picked colour too, not just the panel rows.
           color: it.color ?? null,
-          notes: it.notes ?? null, startMin: s, endMin: e !== null && e > s ? e : s + 60,
-        }];
+          notes: it.notes ?? null,
+          startMin: s, endMin: Math.min(DAY_MINUTES, s + span), continuation: false,
+          // Where it really ends, when that is past midnight. ⚠️ `endMin` is CLAMPED to the day, so
+          // labelling the block from it printed "11:45 PM" for an entry that ends at 1:00 AM.
+          spillTo: s + span <= DAY_MINUTES ? null : s + span - DAY_MINUTES,
+        };
+        return s + span <= DAY_MINUTES ? [head] : [
+          head,
+          {
+            ...head, origDate: shiftDay(date, 1), startMin: 0, endMin: s + span - DAY_MINUTES,
+            continuation: true, spillTo: null,
+          },
+        ];
       }),
       ...(agenda[date] || []).flatMap((a) => {
         const s = toMin(a.startTime);
         if (s === null) return [];
-        const e = toMin(a.endTime);
-        return [{
+        const span = spanMin(s, toMin(a.endTime));
+        const head = {
           key: `ag:${a.sourceDate}::${a.title}`, source: 'agenda' as const, id: '', title: a.title,
           sourceDate: a.sourceDate, origDate: date, category: a.category ?? null,
           color: null, // an imported agenda entry carries no colour of its own
-          notes: null, startMin: s, endMin: e !== null && e > s ? e : s + 60,
-        }];
+          notes: null,
+          startMin: s, endMin: Math.min(DAY_MINUTES, s + span), continuation: false,
+          spillTo: s + span <= DAY_MINUTES ? null : s + span - DAY_MINUTES,
+        };
+        return s + span <= DAY_MINUTES ? [head] : [
+          head,
+          {
+            ...head, origDate: shiftDay(date, 1), startMin: 0, endMin: s + span - DAY_MINUTES,
+            continuation: true, spillTo: null,
+          },
+        ];
       }),
     ]);
 
@@ -1538,7 +1692,7 @@ export const LifeCalendar: React.FC = () => {
                     return (
                       <div
                         key={r.key}
-                        onPointerDown={(e) => onEvDown(e, {
+                        onPointerDown={r.continuation ? undefined : (e) => onEvDown(e, {
                           source: r.source, id: r.id || undefined, title: r.title,
                           sourceDate: r.sourceDate, origDate: r.origDate,
                           startTime: fromMin(r.startMin), endTime: fromMin(r.endMin),
@@ -1550,7 +1704,9 @@ export const LifeCalendar: React.FC = () => {
                             const it = items.find((i) => i.id === r.id);
                             if (it) openEdit(it);
                           } else {
-                            flash('From your agenda — hold or right-click to delete it, or drag to change the time. Wiz syncs Obsidian to match.');
+                            /* A bot-owned entry opens the same editor, in override mode. The grid
+                               block knows its own day and times, so a continuation opens on the head. */
+                            openAgendaEdit(r.sourceDate, r.title);
                           }
                         }}
                         onContextMenu={(e) => {
@@ -1563,12 +1719,19 @@ export const LifeCalendar: React.FC = () => {
                             showAgendaMenu(e.clientX, e.clientY, r.sourceDate, r.title);
                           }
                         }}
-                        title={r.source === 'agenda'
-                          ? `${r.title} — from your Obsidian agenda; drag to change the time or day`
-                          : `${r.title} — tap to edit, hold or right-click for options, drag to change the time`}
-                        className={`absolute z-10 cursor-grab touch-none select-none overflow-hidden border px-1 py-0.5 text-[10px] leading-tight ${
+                        title={r.continuation
+                          ? `${r.title} — continued from the day before (this entry runs past midnight); tap to edit`
+                          : r.source === 'agenda'
+                            ? `${r.title} — from your Obsidian agenda; drag to change the time or day`
+                            : `${r.title} — tap to edit, hold or right-click for options, drag to change the time`}
+                        className={`absolute z-10 select-none overflow-hidden border px-1 py-0.5 text-[10px] leading-tight ${
+                          r.continuation ? '' : 'cursor-grab touch-none'
+                        } ${
                           catOf(r.category, r.color).chip
                         } ${r.source === 'agenda' ? 'border-dashed' : ''} ${
+                          // A dashed TOP edge is the cue that this is the back half of one entry.
+                          r.continuation ? 'border-t-2 border-t-white/45' : ''
+                        } ${
                           isDragging ? 'pointer-events-none z-30 opacity-90 shadow-lg ring-2 ring-cyan-300/60' : ''
                         }`}
                         style={{
@@ -1579,14 +1742,23 @@ export const LifeCalendar: React.FC = () => {
                         }}
                       >
                         <div className="flex items-baseline gap-1 overflow-hidden">
-                          <span className="shrink-0 font-semibold opacity-80">{fmt12(fromMin(r.startMin))}</span>
+                          <span className="shrink-0 font-semibold opacity-80">
+                            {r.continuation ? '↳' : fmt12(fromMin(r.startMin))}
+                          </span>
                           <span className="truncate">{r.title}</span>
                         </div>
                         {blockH >= 44 && (
                           <div className="truncate opacity-60">
-                            {r.notes ? r.notes : fmt12(fromMin(r.endMin))}
+                            {r.notes
+                              ? r.notes
+                              // An entry that runs past midnight: show where it really ends
+                              // (the arrow says "tomorrow"), never the day-clamped 11:45 PM.
+                              : r.spillTo !== null
+                                ? `→ ${fmt12(fromMin(r.spillTo))}`
+                                : fmt12(fromMin(r.endMin))}
                           </div>
                         )}
+                        {!r.continuation && (<>
                         {/* TOP HANDLE — drag the top edge to change the START time. */}
                         <div
                           onPointerDown={(e) => {
@@ -1620,6 +1792,7 @@ export const LifeCalendar: React.FC = () => {
                         >
                           <span className="mb-px h-[3px] w-7 rounded-full bg-white/30 transition-colors group-hover:bg-white/80" />
                         </div>
+                        </>)}
                       </div>
                     );
                   })}
@@ -1819,8 +1992,15 @@ export const LifeCalendar: React.FC = () => {
                   <div className="truncate px-3 pb-1 pt-1.5 text-[10px] font-bold uppercase tracking-wider text-white/40">
                     From your agenda · {m.title}
                   </div>
-                  {/* No Edit: the site can never rewrite the bot's table, so offering one would
-                      promise something that gets reverted on the next push. */}
+                  {/* Edit is offered now — as an OVERRIDE, which the bot honours instead of
+                      reverting. The day and the times are editable; the title is not, because it is
+                      the key the override joins on. */}
+                  <button
+                    onClick={() => { setMenu(null); openAgendaEdit(m.date, m.title); }}
+                    className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm text-white/90 transition-colors hover:bg-white/10"
+                  >
+                    <Pencil className="h-4 w-4 text-cyan-300" /> Edit
+                  </button>
                   <button
                     onClick={() => { setMenu(null); removeAgendaEntry(m.date, m.title); }}
                     className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm text-rose-200 transition-colors hover:bg-rose-400/15"
@@ -1828,7 +2008,7 @@ export const LifeCalendar: React.FC = () => {
                     <Trash2 className="h-4 w-4" /> Delete
                   </button>
                   <div className="px-3 pb-2 pt-1 text-[10px] leading-snug text-white/35">
-                    Also removes it from Obsidian on the next run.
+                    Edit changes the day and times. Delete also removes it from Obsidian on the next run.
                   </div>
                 </>
               )}
@@ -1849,12 +2029,18 @@ export const LifeCalendar: React.FC = () => {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="mb-4 flex items-center justify-between">
-              <h3 className="text-lg font-bold text-white">{editor.id ? 'Edit' : 'New'} {editor.kind === 'todo' ? 'todo' : 'event'}</h3>
+              <h3 className="text-lg font-bold text-white">
+                {editor.mode === 'agenda'
+                  ? 'Edit · from your agenda'
+                  : `${editor.id ? 'Edit' : 'New'} ${editor.kind === 'todo' ? 'todo' : 'event'}`}
+              </h3>
               <button onClick={() => setEditor(null)} className="text-white/40 hover:text-white/70" aria-label="Close">
                 <X className="h-5 w-5" />
               </button>
             </div>
 
+            {/* A bot-owned entry cannot be turned into one of his own todos — it is not his row. */}
+            {editor.mode === 'item' && (
             <div className="mb-4 flex gap-2">
               {(['event', 'todo'] as const).map((k) => (
                 <button
@@ -1868,6 +2054,7 @@ export const LifeCalendar: React.FC = () => {
                 </button>
               ))}
             </div>
+            )}
 
             <label className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-white/45">Title</label>
             <input
@@ -1875,12 +2062,23 @@ export const LifeCalendar: React.FC = () => {
               value={editor.title}
               onChange={(e) => setEditor((ed) => (ed ? { ...ed, title: e.target.value } : ed))}
               onKeyDown={(e) => { if (e.key === 'Enter') saveEditor(); }}
+              readOnly={editor.mode === 'agenda'}
               placeholder={editor.kind === 'todo' ? 'What needs doing?' : 'What is it?'}
-              className="mb-4 w-full rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-sm text-white placeholder-white/30 outline-none focus:border-cyan-400/60"
+              className={`w-full rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-sm text-white placeholder-white/30 outline-none focus:border-cyan-400/60 ${
+                editor.mode === 'agenda' ? 'cursor-not-allowed text-white/50' : ''
+              }`}
             />
+            {editor.mode === 'agenda' && (
+              <div className="mb-4 mt-1 text-[11px] leading-snug text-white/30">
+                Renaming is done in Obsidian — the title is how this entry is matched back to your
+                agenda, so changing it here would just make the original reappear. Day and times are
+                yours to change.
+              </div>
+            )}
+            {editor.mode === 'item' && <div className="mb-4" />}
 
             <div className="mb-4 grid grid-cols-2 gap-3">
-              <div>
+              <div className={editor.mode === 'agenda' ? 'col-span-2' : ''}>
                 <label className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-white/45">Date</label>
                 <input
                   type="date"
@@ -1889,6 +2087,7 @@ export const LifeCalendar: React.FC = () => {
                   className="w-full rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-sm text-white outline-none focus:border-cyan-400/60"
                 />
               </div>
+              {editor.mode === 'item' && (
               <div>
                 <label className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-white/45">Category</label>
                 <select
@@ -1899,6 +2098,7 @@ export const LifeCalendar: React.FC = () => {
                   {CATS.map((c) => <option key={c.key} value={c.key} className="bg-[#020408]">{c.label}</option>)}
                 </select>
               </div>
+              )}
             </div>
 
             {/* A todo's horizon. Three named folders plus the unfiled state. */}
@@ -1923,7 +2123,7 @@ export const LifeCalendar: React.FC = () => {
 
             {/* An event's colour. "Auto" keeps the category hue, so doing nothing
                 preserves exactly what the calendar looked like before. */}
-            {editor.kind === 'event' && (
+            {editor.mode === 'item' && editor.kind === 'event' && (
               <div className="mb-4">
                 <label className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-white/45">Colour</label>
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1971,18 +2171,49 @@ export const LifeCalendar: React.FC = () => {
                     className="w-full rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-sm text-white outline-none focus:border-cyan-400/60"
                   />
                 </div>
-                <div className="col-span-2 text-[11px] text-white/30">Leave the times empty for an all-day event.</div>
+                {/*
+                  ⚠️ THE PAST-MIDNIGHT CASE IS SPELLED OUT HERE, because an end time EARLIER than the
+                  start looks like a mistake and gets people to "fix" it. It is not a mistake: that is
+                  the only way a single end field can express 4:00 PM → 12:30 AM. Daniel's work shift:
+                  *"I start at four and then I get out at 12:30… even if I edit and put it to 12:30 it
+                  doesn't show up on the next day."*
+                */}
+                <div className="col-span-2 text-[11px] leading-snug">
+                  {(() => {
+                    const s = toMin(editor.startTime);
+                    const e = toMin(editor.endTime);
+                    if (s !== null && e !== null && e < s) {
+                      return (
+                        <span className="font-medium text-amber-300">
+                          Ends {fmt12(editor.endTime)} the NEXT day — this runs past midnight and
+                          continues at the top of tomorrow's grid.
+                        </span>
+                      );
+                    }
+                    return (
+                      <span className="text-white/30">
+                        Leave the times empty for an all-day event. An end earlier than the start means
+                        it runs past midnight.
+                      </span>
+                    );
+                  })()}
+                </div>
               </div>
             )}
 
-            <label className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-white/45">Notes</label>
-            <textarea
-              value={editor.notes}
-              onChange={(e) => setEditor((ed) => (ed ? { ...ed, notes: e.target.value } : ed))}
-              rows={3}
-              placeholder="Optional"
-              className="mb-5 w-full resize-none rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-sm text-white placeholder-white/30 outline-none focus:border-cyan-400/60"
-            />
+            {/* Notes belong to his own rows; an agenda entry has nowhere to keep them. */}
+            {editor.mode === 'item' && (
+              <>
+                <label className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-white/45">Notes</label>
+                <textarea
+                  value={editor.notes}
+                  onChange={(e) => setEditor((ed) => (ed ? { ...ed, notes: e.target.value } : ed))}
+                  rows={3}
+                  placeholder="Optional"
+                  className="mb-5 w-full resize-none rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-sm text-white placeholder-white/30 outline-none focus:border-cyan-400/60"
+                />
+              </>
+            )}
 
             <div className="flex gap-2">
               <button
