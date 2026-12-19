@@ -335,6 +335,13 @@ function longDay(iso: string) {
   return parseLocalDate(iso).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' });
 }
 
+/** 'Thu 26' — the day chip on a todo that is not due today. Built by hand because
+ *  `toLocaleDateString` flips weekday/day order between locales ("26 Thu" on some). */
+function shortDay(iso: string) {
+  const d = parseLocalDate(iso);
+  return `${WEEKDAYS[d.getDay()]} ${d.getDate()}`;
+}
+
 type EditorState = {
   open: boolean;
   id: string | null;          // null = creating
@@ -591,13 +598,20 @@ export const LifeCalendar: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const [itemsRes, agendaRes] = await Promise.all([
+      const [itemsRes, agendaRes, allTodosRes] = await Promise.all([
         fetch(`${API}?from=${rangeFrom}&to=${rangeTo}`, { headers: getAuthHeaders() }),
         fetch(`${AGENDA_API}?from=${rangeFrom}&to=${rangeTo}`, { headers: getAuthHeaders() }),
+        // The todo board spans every day, so it cannot ride on the visible range.
+        fetch(`${API}?todos=all`, { headers: getAuthHeaders() }),
       ]);
       if (!itemsRes.ok) throw new Error(`Could not load the calendar (${itemsRes.status})`);
       const itemsData = await itemsRes.json();
-      setItems(itemsData.items || []);
+      const ranged: LifeItem[] = itemsData.items || [];
+      const todosAll: LifeItem[] = allTodosRes.ok ? ((await allTodosRes.json()).items || []) : [];
+      // Union by id: the ranged fetch still owns the events and the chips, the todo
+      // fetch guarantees nothing off-screen is missing from the panel.
+      const seen = new Set(ranged.map((i) => i.id));
+      setItems([...ranged, ...todosAll.filter((t) => !seen.has(t.id))]);
 
       // The agenda layer is optional — a failure there must not blank the whole
       // calendar, so it is caught separately.
@@ -665,6 +679,21 @@ export const LifeCalendar: React.FC = () => {
   // so the month panel and the Day view can never drift apart.
 
   /**
+   * EVERY todo, in one flat list — the day panel's source of truth.
+   *
+   * Todos are a global board, not a per-day slice (see renderDayDetail). Order inside
+   * a list is his manual `sortOrder`; `date` only breaks ties between rows he has
+   * never reordered, then the title, so the fallback stays stable and predictable.
+   */
+  const allTodos = useMemo(
+    () => items
+      .filter((i) => i.kind === 'todo')
+      .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)
+        || (a.date < b.date ? -1 : a.date > b.date ? 1 : a.title.localeCompare(b.title))),
+    [items],
+  );
+
+  /**
    * The agenda AS THE CALENDAR SHOWS IT: every stored entry with Daniel's override
    * applied on top, then bucketed onto the day it now falls on.
    *
@@ -724,18 +753,17 @@ export const LifeCalendar: React.FC = () => {
   const openDetail = (it: LifeItem) => { setMenu(null); setDetailId(it.id); };
 
   /**
-   * The list a todo lives in, IN DISPLAY ORDER: same day, same horizon.
+   * The list a todo lives in, IN DISPLAY ORDER: one horizon, ACROSS ALL DAYS.
    *
-   * `items` arrives from the API already ordered by (date, startTime, sortOrder,
-   * createdAt), and the day panel renders todos in array order, so filtering keeps
-   * the order he sees on screen. Reordering never has to re-sort a copy.
+   * The horizon IS the list. There is not "today's Immediate" and then "yesterday's
+   * Immediate" — there is exactly one Immediate list, which is what makes the order
+   * he sets (and Move up/down) mean the same thing tomorrow. `allTodos` is already in
+   * display order, so filtering preserves it.
    */
-  const todoListOf = useCallback((it: LifeItem) => {
-    const key = bucketKey(it.bucket);
-    return items.filter(
-      (x) => x.kind === 'todo' && x.date === it.date && bucketKey(x.bucket) === key,
-    );
-  }, [items]);
+  const todoListOf = useCallback(
+    (it: LifeItem) => allTodos.filter((x) => bucketKey(x.bucket) === bucketKey(it.bucket)),
+    [allTodos],
+  );
 
   /**
    * Nudge a todo up or down inside its own list.
@@ -756,16 +784,14 @@ export const LifeCalendar: React.FC = () => {
     const snapshot = items;
 
     /*
-     * The ARRAY ORDER is what the day panel renders, so the swap has to happen there
-     * too — replacing each item's values in place would leave the rows where they
-     * were and the buttons would look dead. The group's existing slots are filled
-     * from the new sequence, and every other item keeps its exact position.
+     * The DISPLAY order comes from `sortOrder` (see `allTodos`), so the optimistic
+     * update has to renumber, not just hop array positions — the sort would otherwise
+     * put the rows straight back where they were until the server replied.
      */
-    setItems((prev) => {
-      const groupIds = new Set(next.map((x) => x.id));
-      const seq = next[Symbol.iterator]();
-      return prev.map((x) => (groupIds.has(x.id) ? (seq.next().value as LifeItem) : x));
-    });
+    setItems((prev) => prev.map((x) => {
+      const idx = next.findIndex((n) => n.id === x.id);
+      return idx >= 0 ? { ...x, sortOrder: (idx + 1) * 10 } : x;
+    }));
 
     try {
       const { items: rows } = await post({
@@ -1427,7 +1453,22 @@ export const LifeCalendar: React.FC = () => {
   const renderDayDetail = (date: string) => {
     const list = byDate[date] || [];
     const events = list.filter((i) => i.kind === 'event');
-    const todos = list.filter((i) => i.kind === 'todo');
+    /*
+     * ⚠️ TODOS ARE **NOT** SCOPED TO THE SELECTED DAY.
+     *
+     * They used to be (`list.filter(kind === 'todo')`), and at every midnight his
+     * whole list vanished: 21 todos all dated Dec 18, the calendar rolled to Dec 19,
+     * the panel showed "No todos for this day" and it read as data loss.
+     *
+     * Daniel, Dec 19: "Global lists — all open todos always visible under the
+     * calendar, no matter which day you're on. Day = due day, never a filter."
+     *
+     * So every todo is listed here whatever its day; a row whose day is not the
+     * selected one carries its own day chip, and anything due before today is marked
+     * overdue. Ordering inside a list is the manual `sortOrder`; the day is only the
+     * tiebreak for rows he has never reordered.
+     */
+    const todos = allTodos;
     const imported = agenda[date] || [];
     const doneCount = todos.filter((t) => t.done).length;
 
@@ -1497,7 +1538,7 @@ export const LifeCalendar: React.FC = () => {
           </div>
           {todos.length === 0 ? (
             <div className="rounded-lg border border-dashed border-white/10 px-3 py-3 text-center text-xs text-white/30">
-              No todos for this day
+              No todos yet — add one with the Todo button above
             </div>
           ) : (
             <div className="space-y-3">
@@ -1554,6 +1595,21 @@ export const LifeCalendar: React.FC = () => {
                   <div className={`min-w-0 flex-1 truncate text-left text-sm ${it.done ? 'text-white/40 line-through' : 'text-white/90'}`}>
                     {it.title}
                   </div>
+                  {/* The list now spans every day, so a row that is NOT due today has to
+                      say which day it is. Past-due is called out, because on a global
+                      board "yesterday's task" is the thing he needs to see first. */}
+                  {it.date !== today && (
+                    <span
+                      className={`shrink-0 rounded border px-1 py-0.5 text-[10px] font-medium ${
+                        it.date < today
+                          ? 'border-amber-400/40 bg-amber-400/10 text-amber-200'
+                          : 'border-white/15 bg-white/5 text-white/40'
+                      }`}
+                      title={it.date < today ? `Was due ${longDay(it.date)}` : `Due ${longDay(it.date)}`}
+                    >
+                      {it.date < today ? `due ${shortDay(it.date)}` : shortDay(it.date)}
+                    </span>
+                  )}
                   <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${catOf(it.category, it.color).dot}`} />
                   <button
                     data-todo-act="delete"

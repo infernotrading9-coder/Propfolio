@@ -62,16 +62,19 @@ function cleanTitle(v: unknown): string | null {
 }
 
 /**
- * Where a NEW todo goes: the bottom of its own list (one day + one horizon).
+ * Where a NEW todo goes: the bottom of its own LIST.
  *
- * Without this every new row landed on `sortOrder` 0 and jumped to the TOP of a
- * list he had already arranged by hand. Values are spaced by 10 so a later
- * insert/swap has room without rewriting the whole list.
+ * ⚠️ A "list" is ONE HORIZON ACROSS ALL DAYS, not one day's slice — the day panel
+ * shows every open todo whatever day it is dated, so ordering has to be scoped the
+ * same way. Scoping it to the day would give two todos in Immediate with
+ * `sort_order` 10 each and an order that changes depending on which day you look at.
+ *
+ * Without this every new row landed on 0 and jumped to the TOP of a list he had
+ * already arranged by hand. Values are spaced by 10 so an insert has room.
  */
-async function nextSortOrder(userId: string, date: string, bucket: string | null) {
+async function nextSortOrder(userId: string, bucket: string | null) {
   const where = and(
     eq(lifeCalendarItems.userId, userId),
-    eq(lifeCalendarItems.date, date),
     bucket === null
       ? sql`${lifeCalendarItems.bucket} IS NULL`
       : eq(lifeCalendarItems.bucket, bucket),
@@ -98,6 +101,30 @@ export const handler: Handler = async (event) => {
   try {
     if (event.httpMethod === 'GET') {
       const q = event.queryStringParameters || {}
+
+      /*
+       * `?todos=all` — every todo, whatever its date.
+       *
+       * The calendar only ever fetched the visible range, which was fine when the day
+       * panel showed one day's todos. It is not fine now: the panel is a GLOBAL board
+       * (Immediate / Mid-term / Regular across all days), so a todo dated last week
+       * has to arrive even while he is looking at next month. Same shape, same user
+       * scoping; only the date bounds and the kind differ.
+       */
+      if (q.todos === 'all') {
+        const todoRows = await db.select().from(lifeCalendarItems)
+          .where(and(
+            eq(lifeCalendarItems.userId, user.id),
+            eq(lifeCalendarItems.kind, 'todo'),
+          ))
+          .orderBy(
+            asc(lifeCalendarItems.sortOrder),
+            asc(lifeCalendarItems.date),
+            asc(lifeCalendarItems.createdAt),
+          )
+        return json(200, { items: todoRows.map(shape) }, headers)
+      }
+
       const from = q.from || q.date
       const to = q.to || from
       if (!from || !DATE_RE.test(from)) return json(400, { error: 'from must be YYYY-MM-DD' }, headers)
@@ -161,7 +188,7 @@ export const handler: Handler = async (event) => {
         bucket: isTodo ? bucket : null,
         color,
         done: false,
-        sortOrder: await nextSortOrder(user.id, String(body.date), isTodo ? bucket : null),
+        sortOrder: await nextSortOrder(user.id, isTodo ? bucket : null),
       }).returning()
       return json(200, { item: shape(row) }, headers)
     }
@@ -189,21 +216,17 @@ export const handler: Handler = async (event) => {
       }
       patch.bucket = b
     }
-    // `date` is optional: moving a todo to another DAY keeps its list position
-    // meaningful only inside the destination day, so the client sends both.
-    if ('date' in body) {
-      if (!DATE_RE.test(String(body.date))) return json(400, { error: 'date must be YYYY-MM-DD' }, headers)
-      patch.date = String(body.date)
-    }
 
-    const updated: any[] = []
-    for (let i = 0; i < ids.length; i++) {
-      const [row] = await db.update(lifeCalendarItems)
+    // One UPDATE per id, fired together — a list is normally a handful of rows and a
+    // whole-horizon list is ~20; sequentially that was a second of round trips on
+    // every nudge. Every write is still scoped by user_id, so a leaked id is a no-op.
+    const written = await Promise.all(ids.map((id, i) =>
+      db.update(lifeCalendarItems)
         .set({ ...patch, sortOrder: (i + 1) * 10 })
-        .where(and(eq(lifeCalendarItems.id, ids[i]), eq(lifeCalendarItems.userId, user.id)))
-        .returning()
-      if (row) updated.push(shape(row))
-    }
+        .where(and(eq(lifeCalendarItems.id, id), eq(lifeCalendarItems.userId, user.id)))
+        .returning(),
+    ))
+    const updated = written.flat().map(shape)
     return json(200, { ok: true, items: updated }, headers)
   }
 
