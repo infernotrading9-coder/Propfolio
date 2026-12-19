@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ChevronLeft, ChevronRight, Plus, X, Trash2, Check, Loader2, AlertCircle,
+  ChevronLeft, ChevronRight, ChevronUp, ChevronDown, Plus, X, Trash2, Check, Loader2, AlertCircle,
   Clock, CalendarDays, ListTodo, Inbox, Pencil,
 } from 'lucide-react';
 import { NeonCard } from './NeonCard';
@@ -42,6 +42,8 @@ export interface LifeItem {
   /** Events only — a PALETTE key ('teal'…), null = use the category colour. */
   color: string | null;
   done: boolean;
+  /** Todos only — position inside its own list (one day + one horizon). */
+  sortOrder?: number;
 }
 
 interface AgendaEntry {
@@ -165,16 +167,33 @@ const PALETTE: { key: string; label: string; dot: string; chip: string }[] = [
 const PALETTE_BY_KEY = new Map(PALETTE.map((p) => [p.key, p]));
 
 /**
- * Todo horizons, in Daniel's own words: "do soon ... midterm to do's and long term
- * to do's". '' is the unfiled state, kept as an explicit choice so a todo can be
- * taken back OUT of a folder instead of being stuck in one.
+ * Todo horizons — THREE lists, in the order they are shown:
+ * Immediate / Mid-term / Regular.
+ *
+ * ⚠️ The KEYS stay 'soon' | 'mid' | '' even though the labels changed, because the
+ * keys are what the DB constraint (69 migration) and every stored row already use.
+ * Renaming keys would mean rewriting live rows for a cosmetic change.
+ *
+ * 'long' is no longer offered: Daniel asked for exactly three ("immidiate todos
+ * midterm and just regular todos"). Rows still carrying 'long' from the old picker
+ * are filed under Regular by `bucketKey` below, so nothing disappears from the tab
+ * and nothing has to be rewritten in the database.
  */
 const BUCKET_OPTS = [
-  { key: 'soon', label: 'Soon' },
+  { key: 'soon', label: 'Immediate' },
   { key: 'mid', label: 'Mid-term' },
-  { key: 'long', label: 'Long-term' },
-  { key: '', label: 'Unfiled' },
+  { key: '', label: 'Regular' },
 ];
+
+/**
+ * Which list a todo actually belongs to. Anything not explicitly "Immediate" or
+ * "Mid-term" — including the retired 'long', a null, or an empty string — is a
+ * plain REGULAR todo. Grouping by this (not by the raw column) is what guarantees
+ * every todo is visible: a row whose bucket isn't in BUCKET_OPTS would otherwise
+ * fall through every group and silently disappear from the calendar.
+ */
+const BUCKET_KEYS = new Set(BUCKET_OPTS.map((b) => b.key).filter((k) => k !== ''));
+const bucketKey = (b?: string | null) => (b && BUCKET_KEYS.has(b) ? b : '');
 
 const nameHash = (s: string) => {
   let h = 0;
@@ -341,7 +360,7 @@ type EditorState = {
   startTime: string;          // '' = all-day
   endTime: string;
   category: string;
-  bucket: string;   // todos: 'soon' | 'mid' | 'long' | '' (unfiled)
+  bucket: string;   // todos: 'soon' (Immediate) | 'mid' (Mid-term) | '' (Regular)
   color: string;    // events: PALETTE key, '' = auto (category colour)
   notes: string;
 };
@@ -374,6 +393,19 @@ export const LifeCalendar: React.FC = () => {
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [editor, setEditor] = useState<EditorState | null>(null);
+  /**
+   * The READ-ONLY detail sheet: everything about one item at a glance — full title,
+   * horizon, day, category, status, and the whole note without a two-line clamp —
+   * with the actions that change it (tick, horizons, reorder, edit, delete).
+   *
+   * It exists because tapping a todo opened the EDIT form, which is the wrong first
+   * question: Daniel asked for "a pop up with all the details of the todos".
+   *
+   * ⚠️ It stores the ID, not a copy of the item. A tick, a horizon change or a
+   * reorder updates `items`; holding a snapshot would leave the open sheet showing
+   * the OLD state of the thing he just changed, which reads as "the tick didn't work".
+   */
+  const [detailId, setDetailId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -615,7 +647,14 @@ export const LifeCalendar: React.FC = () => {
         if (!a.startTime && b.startTime) return -1;
         if (a.startTime && !b.startTime) return 1;
         if (a.startTime && b.startTime && a.startTime !== b.startTime) return a.startTime < b.startTime ? -1 : 1;
-        return a.title.localeCompare(b.title);
+        /*
+         * Same slot (every todo lands here): his OWN order wins. This sort used to
+         * fall straight through to the title, which silently undid every reorder on
+         * the next render — the rows came back alphabetical. `sortOrder` is the
+         * manual position; rows he never reordered are all 0 and keep the old
+         * alphabetical behaviour.
+         */
+        return (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.title.localeCompare(b.title);
       });
     }
     return m;
@@ -677,10 +716,100 @@ export const LifeCalendar: React.FC = () => {
     startTime: it.startTime || '',
     endTime: it.endTime || '',
     category: it.category || 'other',
-    bucket: it.bucket || '',
+    bucket: bucketKey(it.bucket),
     color: it.color || '',
     notes: it.notes || '',
   });
+
+  const openDetail = (it: LifeItem) => { setMenu(null); setDetailId(it.id); };
+
+  /**
+   * The list a todo lives in, IN DISPLAY ORDER: same day, same horizon.
+   *
+   * `items` arrives from the API already ordered by (date, startTime, sortOrder,
+   * createdAt), and the day panel renders todos in array order, so filtering keeps
+   * the order he sees on screen. Reordering never has to re-sort a copy.
+   */
+  const todoListOf = useCallback((it: LifeItem) => {
+    const key = bucketKey(it.bucket);
+    return items.filter(
+      (x) => x.kind === 'todo' && x.date === it.date && bucketKey(x.bucket) === key,
+    );
+  }, [items]);
+
+  /**
+   * Nudge a todo up or down inside its own list.
+   *
+   * Optimistic: the array is re-sequenced immediately (the group's slots are filled
+   * from the new order, everything else stays exactly where it was), then the whole
+   * list is persisted in one `reorder` call. A refusal restores the snapshot — a
+   * silent no-op would look like the buttons were broken.
+   */
+  const moveTodo = async (it: LifeItem, delta: -1 | 1) => {
+    const list = todoListOf(it);
+    const i = list.findIndex((x) => x.id === it.id);
+    const j = i + delta;
+    if (i < 0 || j < 0 || j >= list.length) return;
+
+    const next = [...list];
+    [next[i], next[j]] = [next[j], next[i]];
+    const snapshot = items;
+
+    /*
+     * The ARRAY ORDER is what the day panel renders, so the swap has to happen there
+     * too — replacing each item's values in place would leave the rows where they
+     * were and the buttons would look dead. The group's existing slots are filled
+     * from the new sequence, and every other item keeps its exact position.
+     */
+    setItems((prev) => {
+      const groupIds = new Set(next.map((x) => x.id));
+      const seq = next[Symbol.iterator]();
+      return prev.map((x) => (groupIds.has(x.id) ? (seq.next().value as LifeItem) : x));
+    });
+
+    try {
+      const { items: rows } = await post({
+        action: 'reorder',
+        ids: next.map((x) => x.id),
+        bucket: bucketKey(it.bucket) || null,
+      });
+      const byId = new Map((rows || []).map((r: LifeItem) => [r.id, r]));
+      setItems((prev) => prev.map((x) => (byId.get(x.id) as LifeItem) ?? x));
+    } catch (e: any) {
+      setItems(snapshot);
+      flash(e?.message || 'Could not reorder');
+    }
+  };
+
+  /**
+   * File a todo under another horizon. It lands at the BOTTOM of the destination
+   * list (that is what "just move it there" means) and the whole destination list is
+   * persisted in the same call, so its new position sticks across a reload.
+   */
+  const setTodoBucket = async (it: LifeItem, key: string) => {
+    if (bucketKey(it.bucket) === key) return;
+    const dest = items.filter(
+      (x) => x.kind === 'todo' && x.date === it.date && bucketKey(x.bucket) === key && x.id !== it.id,
+    );
+    const ids = [...dest.map((x) => x.id), it.id];
+    const snapshot = items;
+
+    // Pulled out of its old slot and appended, so the array order (which is what the
+    // group renders in) already shows it last in its new list.
+    setItems((prev) => [
+      ...prev.filter((x) => x.id !== it.id),
+      { ...it, bucket: key || null, sortOrder: ids.length * 10 },
+    ]);
+
+    try {
+      const { items: rows } = await post({ action: 'reorder', ids, bucket: key || null });
+      const byId = new Map((rows || []).map((r: LifeItem) => [r.id, r]));
+      setItems((prev) => prev.map((x) => (byId.get(x.id) as LifeItem) ?? x));
+    } catch (e: any) {
+      setItems(snapshot);
+      flash(e?.message || 'Could not move that todo');
+    }
+  };
 
   /**
    * The times an agenda entry is CURRENTLY showing: his override if he has made one, otherwise
@@ -1254,9 +1383,9 @@ export const LifeCalendar: React.FC = () => {
         onPointerMove={onChipMove}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
-        onClick={(e) => { e.stopPropagation(); if (justDragged.current) return; openEdit(it); }}
+        onClick={(e) => { e.stopPropagation(); if (justDragged.current) return; openDetail(it); }}
         onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); showMenu(e.clientX, e.clientY, it); }}
-        title={`${it.title} — tap to edit, hold or right-click for options, drag to another day`}
+        title={`${it.title} — tap for details, hold or right-click for options, drag to another day`}
         className={`flex touch-none select-none items-center gap-1 overflow-hidden rounded border px-1 py-0.5 text-[10px] leading-tight ${
           catOf(it.category, it.color).chip
         } ${draggingId === it.id ? 'pointer-events-none opacity-40' : 'cursor-grab'} ${
@@ -1303,13 +1432,13 @@ export const LifeCalendar: React.FC = () => {
     const doneCount = todos.filter((t) => t.done).length;
 
     /**
-     * Todos grouped by horizon, in Daniel's order — Soon, Mid-term, Long-term, then
-     * Unfiled. Empty groups are dropped so a quiet day never renders three blank
-     * headers, and when only ONE group has rows its label is hidden too: a lone
-     * "Soon" above a lone todo is just noise.
+     * Todos grouped by horizon, in Daniel's order — Immediate, Mid-term, Regular.
+     * Empty groups are dropped so a quiet day never renders three blank headers, and
+     * when only ONE group has rows its label is hidden too: a lone "Immediate" above
+     * a lone todo is just noise.
      */
     const todoGroups = BUCKET_OPTS
-      .map((g) => ({ ...g, rows: todos.filter((t) => (t.bucket || '') === g.key) }))
+      .map((g) => ({ ...g, rows: todos.filter((t) => bucketKey(t.bucket) === g.key) }))
       .filter((g) => g.rows.length > 0);
     const showGroupLabels = todoGroups.length > 1;
 
@@ -1384,16 +1513,37 @@ export const LifeCalendar: React.FC = () => {
               {g.rows.map((it) => (
                 <div
                   key={it.id}
-                  onPointerDown={(e) => onChipDown(e, it)}
+                  /*
+                   * ⚠️ TAP-TO-OPEN LIVES ON THE ROW, NOT ON AN INNER BUTTON.
+                   *
+                   * The row captures the pointer on pointerdown (that is what makes a
+                   * drag survive the finger leaving the row). Pointer capture RETARGETS
+                   * the follow-up click to the capturing element — so the old inner
+                   * <button onClick={openEdit}> never received it: tapping a todo did
+                   * absolutely nothing. Verified in a browser (click landed on the row,
+                   * not the button).
+                   *
+                   * The fix is two-part: the row itself opens the details, and the small
+                   * icon buttons skip the capture entirely (`data-todo-act` below) so
+                   * their own click fires normally — the tick and delete were dead for
+                   * the same reason.
+                   */
+                  onPointerDown={(e) => {
+                    if ((e.target as HTMLElement).closest('[data-todo-act]')) return;
+                    onChipDown(e, it);
+                  }}
                   onPointerMove={onChipMove}
                   onPointerUp={endDrag}
                   onPointerCancel={endDrag}
+                  onClick={() => { if (justDragged.current) return; openDetail(it); }}
+                  title={`${it.title} — tap for details, hold for options, drag to another day`}
                   className={`group flex touch-none select-none items-center gap-2 rounded-lg border border-white/10 bg-white/5 px-2.5 py-2 ${
-                    draggingId === it.id ? 'pointer-events-none opacity-40' : 'cursor-grab'
+                    draggingId === it.id ? 'pointer-events-none opacity-40' : 'cursor-pointer'
                   }`}
                 >
                   <button
-                    onClick={() => toggleTodo(it)}
+                    data-todo-act="toggle"
+                    onClick={(e) => { e.stopPropagation(); toggleTodo(it); }}
                     aria-label={it.done ? 'Mark not done' : 'Mark done'}
                     className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
                       it.done ? 'border-emerald-400 bg-emerald-400 text-[#020408]' : 'border-white/30 hover:border-white/60'
@@ -1401,15 +1551,13 @@ export const LifeCalendar: React.FC = () => {
                   >
                     {it.done && <Check className="h-3 w-3" strokeWidth={3} />}
                   </button>
-                  <button
-                    onClick={() => openEdit(it)}
-                    className={`min-w-0 flex-1 truncate text-left text-sm ${it.done ? 'text-white/40 line-through' : 'text-white/90'}`}
-                  >
+                  <div className={`min-w-0 flex-1 truncate text-left text-sm ${it.done ? 'text-white/40 line-through' : 'text-white/90'}`}>
                     {it.title}
-                  </button>
+                  </div>
                   <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${catOf(it.category, it.color).dot}`} />
                   <button
-                    onClick={() => removeItem(it)}
+                    data-todo-act="delete"
+                    onClick={(e) => { e.stopPropagation(); removeItem(it); }}
                     aria-label="Delete"
                     className="shrink-0 rounded p-1 text-white/50 transition-colors hover:bg-white/10 hover:text-white"
                   >
@@ -2012,6 +2160,176 @@ export const LifeCalendar: React.FC = () => {
                   </div>
                 </>
               )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ── Detail card — everything about one item, then the things you can do to it ── */}
+      {detailId && (() => {
+        const it = items.find((i) => i.id === detailId);
+        // The row vanished (deleted from another tab / a failed reload): close instead
+        // of rendering an empty shell.
+        if (!it) return null;
+
+        const isTodo = it.kind === 'todo';
+        const list = isTodo ? todoListOf(it) : [];
+        const pos = list.findIndex((x) => x.id === it.id);
+        const horizon = BUCKET_OPTS.find((b) => b.key === bucketKey(it.bucket));
+        const cat = catOf(it.category, it.color);
+
+        return (
+          <div
+            className="fixed inset-0 z-[75] flex items-end justify-center bg-black/70 backdrop-blur-sm sm:items-center"
+            onClick={() => setDetailId(null)}
+          >
+            <div
+              className="w-full max-w-md rounded-t-2xl border border-white/15 bg-[#020408] p-5 shadow-2xl sm:rounded-2xl"
+              style={{ maxHeight: '88vh', overflowY: 'auto' }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="mb-3 flex items-start justify-between gap-2">
+                <span className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${cat.chip}`}>
+                  {isTodo ? <ListTodo className="h-3 w-3" /> : <CalendarDays className="h-3 w-3" />}
+                  {isTodo ? 'Todo' : 'Event'}
+                </span>
+                <button onClick={() => setDetailId(null)} className="text-white/40 hover:text-white/70" aria-label="Close">
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              <h3 className={`mb-3 break-words text-lg font-bold ${it.done ? 'text-white/50 line-through' : 'text-white'}`}>
+                {it.title}
+              </h3>
+
+              <dl className="mb-4 space-y-1.5 text-sm">
+                <div className="flex gap-2">
+                  <dt className="w-20 shrink-0 text-[11px] font-bold uppercase tracking-wider text-white/35">Day</dt>
+                  <dd className="min-w-0 flex-1 text-white/85">{longDay(it.date)}</dd>
+                </div>
+                {isTodo ? (
+                  <>
+                    <div className="flex gap-2">
+                      <dt className="w-20 shrink-0 text-[11px] font-bold uppercase tracking-wider text-white/35">When</dt>
+                      <dd className="min-w-0 flex-1 text-white/85">
+                        {horizon?.label}
+                        {list.length > 1 && (
+                          <span className="ml-1.5 text-[11px] text-white/35">{pos + 1} of {list.length}</span>
+                        )}
+                      </dd>
+                    </div>
+                    <div className="flex gap-2">
+                      <dt className="w-20 shrink-0 text-[11px] font-bold uppercase tracking-wider text-white/35">Status</dt>
+                      <dd className={`min-w-0 flex-1 ${it.done ? 'text-emerald-300' : 'text-white/60'}`}>
+                        {it.done ? 'Done' : 'Not done yet'}
+                      </dd>
+                    </div>
+                  </>
+                ) : (
+                  <div className="flex gap-2">
+                    <dt className="w-20 shrink-0 text-[11px] font-bold uppercase tracking-wider text-white/35">Time</dt>
+                    <dd className="min-w-0 flex-1 text-white/85">
+                      {it.startTime
+                        ? `${fmt12(it.startTime)}${it.endTime
+                          ? ` – ${fmt12(it.endTime)}${crossesMidnight(it.startTime, it.endTime) ? ' (next day)' : ''}`
+                          : ''}`
+                        : 'All day'}
+                    </dd>
+                  </div>
+                )}
+                <div className="flex gap-2">
+                  <dt className="w-20 shrink-0 text-[11px] font-bold uppercase tracking-wider text-white/35">Category</dt>
+                  <dd className="flex min-w-0 flex-1 items-center gap-1.5 text-white/85">
+                    <span className={`h-2 w-2 shrink-0 rounded-full ${cat.dot}`} />
+                    <span className="capitalize">{cat.label}</span>
+                  </dd>
+                </div>
+              </dl>
+
+              <div className="mb-4">
+                <div className="mb-1 text-[11px] font-bold uppercase tracking-wider text-white/35">Notes</div>
+                {it.notes ? (
+                  <div className="max-h-52 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white/80">
+                    {it.notes}
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-dashed border-white/10 px-3 py-2 text-xs text-white/30">
+                    No notes on this one.
+                  </div>
+                )}
+              </div>
+
+              {isTodo && (
+                <>
+                  {/* Which list it belongs to. Tapping a horizon MOVES the todo there and
+                      drops it at the bottom of that list — no save button to forget. */}
+                  <div className="mb-4">
+                    <div className="mb-1 text-[11px] font-bold uppercase tracking-wider text-white/35">List</div>
+                    <div className="flex gap-2">
+                      {BUCKET_OPTS.map((b) => (
+                        <button
+                          key={b.key || 'regular'}
+                          onClick={() => setTodoBucket(it, b.key)}
+                          className={`flex-1 rounded-lg border px-2 py-2 text-xs font-medium transition-colors ${
+                            bucketKey(it.bucket) === b.key
+                              ? 'border-cyan-400/60 bg-cyan-400/15 text-cyan-100'
+                              : 'border-white/15 bg-white/5 text-white/60 hover:text-white'
+                          }`}
+                        >
+                          {b.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Reorder inside the current list. iPad-safe by design: plain buttons,
+                      not a drag gesture — a drag already means "move to another day" here. */}
+                  <div className="mb-4 flex gap-2">
+                    <button
+                      onClick={() => moveTodo(it, -1)}
+                      disabled={pos <= 0}
+                      className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2 py-2 text-xs font-medium text-white/75 transition-colors hover:bg-white/10 disabled:opacity-30"
+                    >
+                      <ChevronUp className="h-3.5 w-3.5" /> Move up
+                    </button>
+                    <button
+                      onClick={() => moveTodo(it, 1)}
+                      disabled={pos < 0 || pos >= list.length - 1}
+                      className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2 py-2 text-xs font-medium text-white/75 transition-colors hover:bg-white/10 disabled:opacity-30"
+                    >
+                      <ChevronDown className="h-3.5 w-3.5" /> Move down
+                    </button>
+                  </div>
+                </>
+              )}
+
+              <div className="flex flex-wrap gap-2">
+                {isTodo && (
+                  <button
+                    onClick={() => toggleTodo(it)}
+                    className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-3 py-2.5 text-sm font-bold transition-colors ${
+                      it.done
+                        ? 'border-white/20 bg-white/5 text-white/70 hover:bg-white/10'
+                        : 'border-emerald-400/50 bg-emerald-400/15 text-emerald-100 hover:bg-emerald-400/25'
+                    }`}
+                  >
+                    <Check className="h-4 w-4" /> {it.done ? 'Undo' : 'Done'}
+                  </button>
+                )}
+                <button
+                  onClick={() => { const t = it; setDetailId(null); openEdit(t); }}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-cyan-400/40 bg-cyan-400/10 px-3 py-2.5 text-sm font-bold text-cyan-100 transition-colors hover:bg-cyan-400/20"
+                >
+                  <Pencil className="h-4 w-4" /> Edit
+                </button>
+                <button
+                  onClick={() => { const t = it; setDetailId(null); removeItem(t); }}
+                  aria-label="Delete"
+                  className="rounded-lg border border-rose-400/40 bg-rose-400/10 px-3 py-2.5 text-rose-200 transition-colors hover:bg-rose-400/20"
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              </div>
             </div>
           </div>
         );

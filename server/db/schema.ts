@@ -532,6 +532,13 @@ export const lifeCalendarItems = pgTable('life_calendar_items', {
    */
   color: text('color'),
   done: boolean('done').default(false).notNull(), // todos only
+  /**
+   * Manual position inside a todo's own list (one list = one day + one horizon).
+   * `created_at` used to be the only order, so the only way to put a task first was
+   * to have made it first. Ascending; a new row gets max+10 in its own list so it
+   * lands at the bottom. All 0 (the default) keeps created_at as the tiebreak.
+   */
+  sortOrder: integer('sort_order').default(0).notNull(),
   createdAt: timestamp('created_at').defaultNow(),
   updatedAt: timestamp('updated_at').defaultNow(),
 });

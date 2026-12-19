@@ -41,6 +41,7 @@ const shape = (r: any) => ({
   bucket: r.bucket ?? null,
   color: r.color ?? null,
   done: !!r.done,
+  sortOrder: r.sortOrder ?? 0,
   createdAt: r.createdAt,
   updatedAt: r.updatedAt,
 })
@@ -58,6 +59,28 @@ function cleanTitle(v: unknown): string | null {
   const s = String(v ?? '').trim()
   if (!s) return null
   return s.slice(0, 200)
+}
+
+/**
+ * Where a NEW todo goes: the bottom of its own list (one day + one horizon).
+ *
+ * Without this every new row landed on `sortOrder` 0 and jumped to the TOP of a
+ * list he had already arranged by hand. Values are spaced by 10 so a later
+ * insert/swap has room without rewriting the whole list.
+ */
+async function nextSortOrder(userId: string, date: string, bucket: string | null) {
+  const where = and(
+    eq(lifeCalendarItems.userId, userId),
+    eq(lifeCalendarItems.date, date),
+    bucket === null
+      ? sql`${lifeCalendarItems.bucket} IS NULL`
+      : eq(lifeCalendarItems.bucket, bucket),
+  )
+  const [row] = await db
+    .select({ max: sql<number>`coalesce(max(${lifeCalendarItems.sortOrder}), 0)` })
+    .from(lifeCalendarItems)
+    .where(where)
+  return Number(row?.max ?? 0) + 10
 }
 
 export const handler: Handler = async (event) => {
@@ -86,10 +109,13 @@ export const handler: Handler = async (event) => {
           gte(lifeCalendarItems.date, from),
           lte(lifeCalendarItems.date, to),
         ))
-        // Events sort by time (all-day first), then by insertion so the order is stable.
+        // Events sort by time (all-day first). Todos inside one day+horizon keep the
+        // order Daniel put them in (`sortOrder`), and `createdAt` is the tiebreak so
+        // rows that were never reordered still come back in the order they were made.
         .orderBy(
           asc(lifeCalendarItems.date),
           sql`${lifeCalendarItems.startTime} NULLS FIRST`,
+          asc(lifeCalendarItems.sortOrder),
           asc(lifeCalendarItems.createdAt),
         )
       return json(200, { items: rows.map(shape) }, headers)
@@ -135,11 +161,53 @@ export const handler: Handler = async (event) => {
         bucket: isTodo ? bucket : null,
         color,
         done: false,
+        sortOrder: await nextSortOrder(user.id, String(body.date), isTodo ? bucket : null),
       }).returning()
       return json(200, { item: shape(row) }, headers)
     }
 
-    // Every remaining action needs a target id.
+    // ── reorder (drag / move up-down inside a day's todo list) ───────────────
+  /**
+   * The whole ordering of ONE list is sent at once — `ids` in the order he wants,
+   * plus the horizon the list now belongs to (so dragging a todo from "Immediate"
+   * into "Mid-term" is the same call as nudging it up one place).
+   *
+   * Sending the full list rather than "move id X to index N" means a stale tab
+   * can't half-apply a shuffle: whatever arrives is the truth, and every write is
+   * still scoped to his user_id.
+   */
+  if (action === 'reorder') {
+    const ids: string[] = Array.isArray(body.ids) ? body.ids.map((v: unknown) => String(v)) : []
+    if (!ids.length) return json(400, { error: 'ids must be a non-empty array' }, headers)
+    if (ids.length > 500) return json(400, { error: 'Too many ids' }, headers)
+
+    const patch: Record<string, any> = { updatedAt: new Date() }
+    if ('bucket' in body) {
+      const b = body.bucket ? String(body.bucket) : null
+      if (b && !BUCKETS.includes(b as any)) {
+        return json(400, { error: "bucket must be 'soon', 'mid' or 'long'" }, headers)
+      }
+      patch.bucket = b
+    }
+    // `date` is optional: moving a todo to another DAY keeps its list position
+    // meaningful only inside the destination day, so the client sends both.
+    if ('date' in body) {
+      if (!DATE_RE.test(String(body.date))) return json(400, { error: 'date must be YYYY-MM-DD' }, headers)
+      patch.date = String(body.date)
+    }
+
+    const updated: any[] = []
+    for (let i = 0; i < ids.length; i++) {
+      const [row] = await db.update(lifeCalendarItems)
+        .set({ ...patch, sortOrder: (i + 1) * 10 })
+        .where(and(eq(lifeCalendarItems.id, ids[i]), eq(lifeCalendarItems.userId, user.id)))
+        .returning()
+      if (row) updated.push(shape(row))
+    }
+    return json(200, { ok: true, items: updated }, headers)
+  }
+
+  // Every remaining action needs a target id.
     const id = String(body.id || '')
     if (!id) return json(400, { error: 'id is required' }, headers)
 
